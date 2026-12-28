@@ -1,0 +1,18 @@
+{
+  "name": "Ember AI",
+  "short_name": "Ember",
+  "description": "Assistente AI personale ibrido",
+  "start_url": "/EMBER-AI/",
+  "scope": "/EMBER-AI/",
+  "display": "standalone",
+  "background_color": "#0f0f13",
+  "theme_color": "#0f0f13",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 512 512'><rect width='512' height='512' rx='112' fill='%2318181f'/><text x='50%' y='54%' dominant-baseline='middle' text-anchor='middle' font-size='280'>🔥</text></svg>",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
