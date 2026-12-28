@@ -303,6 +303,14 @@ dialog::backdrop{background:#07040bc2;backdrop-filter:blur(8px);-webkit-backdrop
 /* finché c'è l'avvio, la fiamma di destinazione resta nascosta: arriva quella in volo */
 body:has(#splash) :is(.hearth,.gate-mark){visibility:hidden}
 @media(prefers-reduced-motion:reduce){#splash{display:none}body:has(#splash) :is(.hearth,.gate-mark){visibility:visible}.hearth .spark{display:none}}
+.chatrow{position:relative}
+.chatrow .row{padding-right:68px}
+.rowacts{position:absolute;right:4px;top:50%;translate:0 -50%;display:flex}
+.rowacts button{width:30px;height:30px;border-radius:8px;font-size:13px}
+.rowacts button:hover{background:var(--hover)}
+@media(hover:hover){.chatrow .row{padding-right:11px}.rowacts{opacity:0}.chatrow:hover .row,.chatrow:focus-within .row{padding-right:68px}.chatrow:hover .rowacts,.chatrow:focus-within .rowacts{opacity:1}}
+.patches{margin-top:12px;border:1px solid var(--line);border-radius:16px;padding:13px;background:var(--glass);display:flex;flex-direction:column;align-items:flex-start;gap:8px;font-size:13.5px;overflow-wrap:anywhere}
+.patches ul{padding-left:18px;color:var(--dim)}
 /* ---------- 2.0: motori, token, memoria, terminale ---------- */
 .titlebox{display:flex;flex-direction:column;align-items:flex-start;min-width:0;flex:0 1 auto}
 .titlebox #title{max-width:100%;padding:3px 12px}
@@ -798,7 +806,7 @@ function renderList() {
   rows.forEach((c) => (groups[group(c)] ||= []).push(c));
   $('#list').innerHTML = ['Preferite', 'Oggi', 'Ieri', 'Ultimi 7 giorni', 'Meno recenti'].filter((g) => groups[g]).map((g) =>
     `<div class="label">${g}</div>` + groups[g].map((c) =>
-      `<button class="row ${c.id === S.chatId ? 'on' : ''}" data-act="open" data-id="${esc(c.id)}"><span>${esc(c.title)}</span></button>`).join('')
+      `<div class="chatrow"><button class="row ${c.id === S.chatId ? 'on' : ''}" data-act="open" data-id="${esc(c.id)}"><span>${esc(c.title)}</span></button><span class="rowacts"><button data-chat="rename" data-id="${esc(c.id)}" title="Rinomina" aria-label="Rinomina chat">✏️</button><button data-chat="delete" data-id="${esc(c.id)}" title="Elimina" aria-label="Elimina chat">🗑️</button></span></div>`).join('')
   ).join('') || '<div class="label">Nessuna chat</div>';
 }
 
@@ -810,8 +818,84 @@ function openChat(id, projectId = null) {
   $('main').classList.toggle('home', !id);
   $('#msgs').innerHTML = '';
   closeArtifact();
+  lastAttachedFile = null;
   if (id) unsubMessages = store.watch(`chats/${id}/messages`, 'createdAt', (rows) => { if (S.chatId === id) { S.messages = rows; renderMessages(); } });
   renderChrome(); renderList();
+}
+
+$('#list').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-chat]');
+  if (!button) return;
+  event.stopPropagation();
+  document.querySelector('.menu')?.remove();
+  const c = S.chats.find((x) => x.id === button.dataset.id);
+  if (!c) return;
+  if (button.dataset.chat === 'rename') {
+    const title = prompt('Nuovo titolo', c.title)?.trim().slice(0, 80);
+    if (!title) return;
+    c.title = title;
+    renderList(); renderChrome();
+    save('chats/' + c.id, { title });
+  } else if (confirm(`Eliminare "${c.title}"?`)) {
+    S.chats = S.chats.filter((x) => x.id !== c.id);
+    renderList();
+    deleteChat(c.id);
+  }
+});
+
+/* ---------- Patch chirurgiche ---------- */
+let lastAttachedFile = null;   // { name, content }
+const PATCH_RULE = 'SE L\'UTENTE CHIEDE DI MODIFICARE IL FILE ALLEGATO, NON RISCRIVERE MAI L\'INTERO FILE. Restituisci esclusivamente uno o più blocchi nel formato esatto:\n<<<SEARCH>>>\n[codice esatto da cercare nel file originale]\n<<<REPLACE>>>\n[nuovo codice sostitutivo]\n<<<END>>>';
+const patchRegex = () => /^[ \t]*<<<SEARCH>>>[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*<<<REPLACE>>>[ \t]*\r?\n([\s\S]*?)^[ \t]*<<<END>>>[ \t]*$/gm;
+
+// Ogni SEARCH deve trovarsi una sola volta: nel dubbio la patch viene saltata, per non rovinare il file
+function applyPatches(source, answer) {
+  const crlf = source.includes('\r\n');
+  let content = source.replace(/\r\n/g, '\n'), applied = 0, total = 0;
+  const failed = [];
+  for (const [, rawSearch, rawReplace] of (answer || '').matchAll(patchRegex())) {
+    total++;
+    const search = rawSearch.replace(/\r\n/g, '\n');
+    const replace = rawReplace.replace(/\r\n/g, '\n').replace(/\n$/, '');
+    const at = search ? content.indexOf(search) : -1;
+    const twice = at >= 0 && content.indexOf(search, at + 1) >= 0;
+    if (at < 0 || twice) { failed.push(`Patch ${total}: ${twice ? 'il testo compare più volte' : 'testo non trovato'}`); continue; }
+    // una sostituzione vuota elimina anche la riga, senza lasciare un buco
+    const end = at + search.length + (!replace && content[at + search.length] === '\n' ? 1 : 0);
+    content = content.slice(0, at) + replace + content.slice(end);
+    applied++;
+  }
+  return { content: crlf ? content.replace(/\n/g, '\r\n') : content, applied, total, failed };
+}
+
+// Ricostruisce il file dalla cronologia: ultimo allegato di testo + tutte le patch successive.
+// Così funziona anche dopo un ricaricamento, su un altro dispositivo e con più modifiche di fila.
+function fileAt(messages) {
+  let file = null;
+  for (const m of messages) {
+    if (m.role === 'user') {
+      const f = m.attachments?.findLast((a) => a.kind === 'text');
+      if (f) file = { name: f.name, content: f.data };
+    } else if (file && m.status === 'done') file = { name: file.name, content: applyPatches(file.content, m.content).content };
+  }
+  return file;
+}
+
+// Testo della risposta senza i blocchi di patch (e senza i riquadri di codice rimasti vuoti)
+const withoutPatches = (text) => text.replace(patchRegex(), '\u0000')
+  .replace(/^[ \t]*<<<SEARCH>>>[\s\S]*$/m, '\n*Preparo una patch…*')
+  .replace(/```[\w-]*\s*(?:\u0000\s*)+```/g, '')
+  .replace(/\u0000/g, '');
+
+function patchSummary(result, name) {
+  const { applied, total, failed } = result;
+  return `<div class="patches"><b>${applied} patch su ${total} applicate a ${esc(name)}</b>${failed.length ? `<ul>${failed.map((f) => `<li>${esc(f)}</li>`).join('')}</ul><span class="err">Chiedi di rifare le patch non riuscite.</span>` : ''}${applied ? `<button class="primary" data-act="dlpatch">Scarica file aggiornato (${esc(name)})</button>` : ''}</div>`;
+}
+
+function downloadPatched(el) {
+  const i = S.messages.indexOf(messageOf(el));
+  const file = fileAt(S.messages.slice(0, i + 1));
+  if (file) saveBlob(new Blob([file.content], { type: 'text/plain;charset=utf-8' }), file.name);
 }
 
 /* ---------- Markdown sicuro, codice e anteprime ---------- */
@@ -889,8 +973,13 @@ function messageHtml(m, last) {
   const v = mine ? { ...m, content: live.content, reasoning: live.reasoning, sources: live.sources } : m;
   const writing = mine || (m.status === 'streaming' && Date.now() - m.syncedAt < 60_000);
   const name = (mine && live.label) || m.label || modelName(m.model);
+  const file = fileAt(S.messages.slice(0, S.messages.indexOf(m)));
+  const patch = file && /<<<SEARCH>>>/.test(v.content) ? applyPatches(file.content, v.content) : null;
+  const shown = patch ? withoutPatches(v.content) : v.content;
   return `<div class="who"><svg class="mini" aria-hidden="true"><use href="#m-mini"/></svg>${esc(name)}</div>${v.reasoning ? `<details class="think"><summary>${writing && !v.content ? 'Sto ragionando…' : 'Ragionamento'}</summary><div>${esc(v.reasoning)}</div></details>` : ''}
-    <div class="md">${markdown(v.content)}</div>
+    <div class="md">${markdown(shown)}</div>
+    ${patch?.total && !writing && m.status === 'done' ? patchSummary(patch, file.name) : ''}
+    ${patch && !writing && (m.status !== 'done' || !patch.total) ? '<p class="err">Patch incompleta: il file non è stato modificato.</p>' : ''}
     ${m.image ? `<figure class="shot"><img src="${esc(m.image)}" alt="${esc(m.prompt)}"><button class="ghost" data-act="dlimg"><i data-lucide="download"></i>Scarica Immagine</button></figure>` : ''}
     ${writing ? `<div class="typing" style="--t:-${Date.now() % 1200}ms" aria-label="Sto scrivendo"><i></i><i></i><i></i></div>${mine && live.status ? `<span class="wait">${esc(live.status)}</span>` : ''}` : ''}
     ${v.sources?.length ? `<div class="sources">${v.sources.filter((s) => /^https?:\/\//.test(s.url)).map((s) => `<a href="${esc(s.url)}" target="_blank" rel="noreferrer noopener">${esc(s.title || s.url)}</a>`).join('')}</div>` : ''}
@@ -1143,17 +1232,18 @@ function toApi(m, engine, model) {
   return { role: m.role, content: parts };
 }
 
-function systemPrompt(projectId, style, duty) {
+function systemPrompt(projectId, style, duty, file) {
   const p = S.projects.find((x) => x.id === projectId);
   const global = S.settings.systemPrompt ?? S.settings.about;
   const memory = S.settings.projectMemory;
   return [
     `Sei un assistente utile, preciso e cordiale. Oggi è ${new Date().toLocaleDateString('it-IT', { dateStyle: 'full' })}. Usa il Markdown quando aiuta. Se crei pagine web, giochi o grafica, scrivi un unico blocco html o svg completo e autonomo.`,
+    file && `File allegato: "${file.name}".\n${PATCH_RULE}\nOgni blocco SEARCH deve comparire una sola volta nel file. Per le modifiche a questo file, questa regola prevale su qualsiasi richiesta di restituire il file completo.`,
     global && 'Istruzioni generali dell\'utente:\n' + global,
     memory && 'Memoria Progetto (architettura e regole dei progetti dell\'utente):\n' + memory,
     p?.instructions && 'Istruzioni del progetto:\n' + p.instructions,
     p?.knowledge && 'Documenti del progetto:\n' + p.knowledge,
-    DUTIES[duty],
+    !file && DUTIES[duty],
     STYLES[style]
   ].filter(Boolean).join('\n\n');
 }
@@ -1338,6 +1428,7 @@ async function generate(chatId, history, projectId, isNew, opts = {}) {
   const controller = new AbortController();
   const queue = plan(history, opts);
   const style = $('#style').value;
+  const file = lastAttachedFile = fileAt(history);
   const live = { id, content: '', reasoning: '', sources: [], status: '', label: labelFor(queue[0]), controller };
   S.live.set(chatId, live);
   save(path, { role: 'assistant', content: '', model: queue[0].model, label: live.label, status: 'streaming', createdAt: now(), syncedAt: Date.now() });
@@ -1354,7 +1445,7 @@ async function generate(chatId, history, projectId, isNew, opts = {}) {
     query: history.findLast((m) => m.role === 'user')?.content || '',
     warn: (text) => { note = text; toast(text); },
     sources: (list) => addSources(list),
-    messages: (t) => (sent = [{ role: 'system', content: systemPrompt(projectId, style, t.duty) }, ...history.filter((m) => m.content || m.attachments?.length || m.image).map((m) => m.image ? { role: m.role, content: `[Immagine generata: ${m.prompt}]` } : toApi(m, t.engine, t.model))]),
+    messages: (t) => (sent = [{ role: 'system', content: systemPrompt(projectId, style, t.duty, file) }, ...history.filter((m) => m.content || m.attachments?.length || m.image).map((m) => m.image ? { role: m.role, content: `[Immagine generata: ${m.prompt}]` } : toApi(m, t.engine, t.model))]),
     status: (text) => { live.status = text; paint(); },
     chunk: (json) => {
       if (json.error) throw new Error(json.error.message || String(json.error) || 'Errore nella risposta');
@@ -1727,6 +1818,7 @@ async function attach(files) {
       if (kind === 'text' && extra.data.includes('\u0000')) throw new Error('formato non supportato: usa immagini, PDF o testo');
       if (S.attachments.reduce((n, f) => n + f.data.length, extra.data.length) > MAX_ATTACH) throw new Error('troppi allegati in un solo messaggio');
       S.attachments.push({ kind, name: file.name, ...extra });
+      if (kind === 'text') lastAttachedFile = { name: file.name, content: extra.data };
     } catch (e) { toast(`${file.name}: ${e.message}`); }
     progress(null);
   }
@@ -2156,6 +2248,7 @@ const ACTIONS = {
   architect: () => send({ architect: true }),
   imagine: () => imagine(),
   dlimg: downloadImage,
+  dlpatch: downloadPatched,
   run: (el) => runBlock(el),
   runart: runArtifact,
   memory: openMemory,
