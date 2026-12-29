@@ -68,3 +68,20 @@ self.addEventListener('fetch', (e) => {
   else if (CDN.test(request.url)) e.respondWith(library(request));
   // OpenRouter, PC, Firebase e Hugging Face non vengono toccati
 });
+
+// Tocco sulla notifica: torna su Ember e apre la chat
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil((async () => {
+    const [open] = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (!open) return self.clients.openWindow('./?chat=' + encodeURIComponent(e.notification.data?.chatId || ''));
+    await open.focus();
+    open.postMessage({ openChat: e.notification.data?.chatId });
+  })());
+});
+
+// Notifica inviata dal PC (server.py) quando la risposta è pronta
+self.addEventListener('push', (e) => {
+  const d = e.data?.json() || {};
+  e.waitUntil(self.registration.showNotification(d.title || 'EmberAI', { body: d.body || 'Risposta pronta', tag: d.chatId, data: { chatId: d.chatId } }));
+});
