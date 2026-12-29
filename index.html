@@ -1491,7 +1491,7 @@ async function askNotify() {
   const push = await subscribePush();
   if (!out) return;
   if (push) showNotifyState();
-  else if (globalThis.Notification?.permission === 'granted') out.textContent += ' Per averle anche ad app chiusa: PC acceso con il nuovo server.py, poi premi di nuovo.';
+  else if (globalThis.Notification?.permission === 'granted') out.textContent += ' Ad app chiusa no: ' + (pushProblem || 'motivo sconosciuto') + '.';
 }
 const visible = () => new Promise((ok) => {
   if (!document.hidden) return ok();
@@ -1517,23 +1517,33 @@ const pushSubscription = async () => {
   try { return (await (await navigator.serviceWorker?.getRegistration())?.pushManager?.getSubscription()) || null; }
   catch { return null; }
 };
-let vapidKey = null;
+let vapidKey = null, swReg = null, pushProblem = '';
 const loadVapid = async () => {
-  try { vapidKey = (await (await relay('/push/key', { signal: AbortSignal.timeout(5000) })).json()).key || null; } catch {}
+  if (!swReg) try { swReg = await navigator.serviceWorker?.getRegistration(); } catch {}
+  if (vapidKey) return;
+  const url = cfg('sandboxUrl') + '/push/key';
+  try {
+    const res = await relay('/push/key', { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) { pushProblem = `il PC risponde con errore ${res.status} a ${url} (server.py vecchio?)`; return; }
+    vapidKey = (await res.json()).key || null;
+    pushProblem = vapidKey ? '' : 'sul PC manca pywebpush';
+  } catch (e) { pushProblem = `l'iPhone non raggiunge ${url} (${e.name}: ${e.message}). Controlla Tailscale e l'indirizzo`; }
 };
 async function subscribePush() {
   if (globalThis.Notification?.permission !== 'granted') return null;
-  if (!vapidKey) await loadVapid();
+  if (!vapidKey || !swReg) await loadVapid();
   if (!vapidKey) return null;
+  if (!swReg?.pushManager) { pushProblem = swReg ? 'questo dispositivo non offre le notifiche push: apri EmberAI dall\'icona sulla Home' : 'sw.js non è attivo: chiudi e riapri l\'app'; return null; }
+  const options = { userVisibleOnly: true, applicationServerKey: bytes(vapidKey) };
   try {
-    const worker = await navigator.serviceWorker?.getRegistration();
-    const options = { userVisibleOnly: true, applicationServerKey: bytes(vapidKey) };
-    try { return await worker.pushManager.subscribe(options); }
-    catch {   // iscrizione vecchia con un'altra chiave: si rifà
-      await (await worker.pushManager.getSubscription())?.unsubscribe();
-      return await worker.pushManager.subscribe(options);
+    try { return await swReg.pushManager.subscribe(options); }
+    catch (e) {   // iscrizione vecchia con un'altra chiave: si rifà
+      const old = await swReg.pushManager.getSubscription();
+      if (!old) throw e;
+      await old.unsubscribe();
+      return await swReg.pushManager.subscribe(options);
     }
-  } catch { return null; }
+  } catch (e) { pushProblem = `iscrizione non riuscita (${e.name}: ${e.message}). Premi di nuovo`; return null; }
 }
 // Affida la richiesta al PC. Se il PC non c'è (o ha il server.py vecchio) restituisce null
 async function handOver(target, body, ctx) {
@@ -2740,6 +2750,7 @@ else {
   if (!location.protocol.startsWith('http')) return;
   // con sw.js accanto a index.html l'app si apre anche in modalità aereo; senza, funziona lo stesso
   navigator.serviceWorker?.register('sw.js').catch(() => {});
+  navigator.serviceWorker?.ready.then(() => setTimeout(loadVapid, 1500)).catch(() => {});
   const url = location.href.split(/[?#]/)[0];
   link('manifest', 'data:application/manifest+json,' + encodeURIComponent(JSON.stringify({ name: 'EmberAI', short_name: 'EmberAI', start_url: url, display: 'standalone', background_color: '#0a0710', theme_color: '#0a0710', icons: [{ src: icon, sizes: '512x512', type: 'image/jpeg' }] })));
 })();
